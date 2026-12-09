@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Ships the Business Source License 1.1 LICENSE file its package.json already declared"
+				}
+			],
+			"date": "2026-12-09",
+			"version": "0.10.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "breaking",
 					"migration": {
 						"instruction": "Combine a transaction's entries per account before posting, so each account appears once",
