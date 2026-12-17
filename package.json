@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/wallet",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "Provider-agnostic, double-entry dollar wallets with reservations, idempotent settlement, and closed-loop marketplace policy for AbsoluteJS apps.",
   "type": "module",
   "license": "BUSL-1.1",
@@ -52,7 +52,40 @@
     "typescript": "^5.9.0"
   },
   "absolutejs": {
-    "manifestContract": 2
+    "manifestContract": 2,
+    "doctorWiring": {
+      "contract": 1,
+      "evidence": "wallet-funding",
+      "standaloneSlots": [
+        "funding"
+      ],
+      "self": [
+        {
+          "path": ".",
+          "name": "createMemoryWalletStore",
+          "slot": "store",
+          "ephemeral": true
+        },
+        {
+          "path": ".",
+          "name": "createPostgresWalletStore",
+          "slot": "store",
+          "clients": [
+            "client"
+          ],
+          "optionalStrings": [
+            "namespace"
+          ],
+          "migrationExport": "walletPostgresSchemaSql"
+        },
+        {
+          "path": ".",
+          "name": "createDrizzleWalletStore",
+          "slot": "store",
+          "migrationExport": "walletPostgresSchemaSql"
+        }
+      ]
+    }
   },
   "peerDependencies": {
     "@absolutejs/agency": ">=0.8.0 <0.9.0",

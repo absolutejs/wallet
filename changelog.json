@@ -5,6 +5,27 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Check both journal entries on funding replay, enforce balance limits under lock and expose read-only funding diagnostics.",
+					"symbols": [
+						"createWallet",
+						"createMemoryWalletStore",
+						"createPostgresWalletStore",
+						"createDrizzleWalletStore",
+						"inspectWalletFunding",
+						"WalletStore",
+						"Wallet",
+						"AgentWallet",
+						"createAgentWallet"
+					]
+				}
+			],
+			"date": "2026-12-17",
+			"version": "0.11.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "breaking",
 					"migration": {
 						"instruction": "Upgrade @absolutejs/agency to 0.8.0 alongside this release.",

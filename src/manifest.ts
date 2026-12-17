@@ -33,7 +33,10 @@ export const manifest = defineManifest<Record<never, never>, AgentWallet>()({
     tagline: "Move value without losing a cent—or moving it twice.",
   },
   settings: Type.Object({}),
-  slots: {},
+  slots: {
+    store: { configPath: "$self", contract: "wallet/store", description: "Wallet journal and reservations", required: true, known: ["@absolutejs/wallet#createMemoryWalletStore","@absolutejs/wallet#createPostgresWalletStore","@absolutejs/wallet#createDrizzleWalletStore"] },
+    funding: { configPath: "$self", contract: "wallet/funding-adapter", description: "Optional external funding adapter", required: false, known: ["@absolutejs/wallet-stripe#createStripeWalletAdapter"] },
+  },
   tools: {
     wallet_policy: tool.runtime({
       annotations: { readOnlyHint: true },

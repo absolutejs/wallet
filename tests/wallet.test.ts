@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createMemoryWalletStore, createWallet, walletPostgresSchemaSql } from "../src";
+import { createMemoryWalletStore, createWallet, inspectWalletFunding, walletPostgresSchemaSql } from "../src";
 
 const setup = async () => {
   const store = createMemoryWalletStore();
@@ -120,4 +120,54 @@ test("PostgreSQL schema enforces a balanced journal", () => {
   expect(sql).toContain("DEFERRABLE INITIALLY DEFERRED");
   expect(sql).toContain("SUM(amount_cents)");
   expect(() => walletPostgresSchemaSql("bad; DROP TABLE pets")).toThrow(/identifier/);
+});
+
+const event = {
+  kind: "funding" as const, accountId: "wallet:buyer", amountCents: 110_000,
+  clearingAccountId: "platform:clearing", idempotencyKey: "PRIVATE_MARKER", paymentRef: "pi_1",
+};
+
+test("replay after reaching the balance limit returns the original transaction", async () => {
+  const { wallet } = await setup();
+  const first = await wallet.applyFundingEvent(event);
+  expect((await wallet.applyFundingEvent(event)).transaction.id).toBe(first.transaction.id);
+  expect((await wallet.snapshot(event.accountId))?.balanceCents).toBe(event.amountCents);
+});
+
+test("the clearing account is bound to the original funding key", async () => {
+  const { wallet } = await setup();
+  const input = { ...event, amountCents: 500 };
+  await wallet.applyFundingEvent(input);
+  await expect(wallet.applyFundingEvent({ ...input, clearingAccountId: "platform:revenue" })).rejects.toThrow(/different input/);
+});
+
+test("two concurrent events cannot jointly exceed the balance limit", async () => {
+  const { wallet } = await setup();
+  const results=await Promise.allSettled([event,{...event,idempotencyKey:"another"}].map(input=>wallet.applyFundingEvent(input)));
+  expect(results.filter(result=>result.status==="fulfilled")).toHaveLength(1);
+  expect((await wallet.snapshot(event.accountId))?.balanceCents).toBe(event.amountCents);
+});
+
+test("funding inspection verifies both sides without returning payment data", async () => {
+  const { store, wallet } = await setup();
+  expect((await inspectWalletFunding(store, event)).outcome).toBe("missing");
+  const {transaction}=await wallet.applyFundingEvent(event);
+  const report=await inspectWalletFunding(store,event);
+  expect(report.outcome).toBe("matched");
+  expect(JSON.stringify(report)).not.toContain("PRIVATE_MARKER");
+  for(const change of [{ amountCents: 1 },{ kind: "refund" as const },{ paymentRef:"another" },{ clearingAccountId:"platform:revenue" }])
+    expect((await inspectWalletFunding(store, {...event,...change})).outcome).toBe("conflict");
+  expect((await inspectWalletFunding(store,{...event,idempotencyKey:" "})).outcome).toBe("invalid");
+  const read=async()=>({...transaction,entries:transaction.entries.slice(0,1)});
+  expect((await inspectWalletFunding({transactionByIdempotencyKey:read},event)).outcome).toBe("conflict");
+  expect((await inspectWalletFunding({transactionByIdempotencyKey:async()=>{throw Error("PRIVATE_MARKER")}},event)).outcome).toBe("unavailable");
+  expect(await wallet.history(event.accountId)).toHaveLength(1);
+});
+
+test("direct funding preserves clearing balance checks and rejects changed retries",async()=>{
+ const {wallet}=await setup();
+ await expect(wallet.fund({...event,clearingAccountId:"platform:revenue"})).rejects.toThrow(/insufficient/);
+ const tx=await wallet.fund(event);
+ expect((await wallet.fund(event)).id).toBe(tx.id);
+ await expect(wallet.fund({...event,paymentRef:"other"})).rejects.toThrow(/different input/);
 });

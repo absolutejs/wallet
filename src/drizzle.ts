@@ -1,3 +1,4 @@
+import { assertFundingMatch, checkFundingLimit, fundingTerms, journalMetadata } from "./funding";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   and,
@@ -463,7 +464,7 @@ export const createDrizzleWalletStore = <DB extends AnyPgDatabase>(
       id: row.id,
       idempotencyKey: row.idempotency_key,
       kind: row.kind,
-      metadata: row.metadata,
+      metadata: journalMetadata(row.metadata),
     };
   };
   const snapshot = async (
@@ -530,52 +531,40 @@ export const createDrizzleWalletStore = <DB extends AnyPgDatabase>(
 
   return {
     account: (id) => loadAccount(db, id),
-    applyFundingEvent: (input) =>
+    atomicFundingPolicy: true,
+    applyFundingEvent: (input, options) =>
       db.transaction(async (transaction) => {
-        const retry = await loadTransaction(
-          transaction,
-          "idempotency_key",
-          input.idempotencyKey,
-        );
-        const credit =
-          input.kind === "funding" || input.kind === "dispute-reversal";
-        const amount = credit ? input.amountCents : -input.amountCents;
-        const transactionKind: WalletTransactionKind =
-          input.kind === "dispute"
-            ? "chargeback"
-            : input.kind === "dispute-reversal"
-              ? "adjustment"
-              : input.kind;
-        if (retry) {
-          if (
-            retry.kind !== transactionKind ||
-            retry.metadata.paymentRef !== input.paymentRef ||
-            retry.entries[0]?.accountId !== input.accountId ||
-            retry.entries[0]?.amountCents !== amount
-          )
-            throw new Error(
-              "wallet: funding idempotency key was reused with different input",
-            );
-          const existing = await snapshot(transaction, input.accountId);
-          if (!existing) throw new Error("wallet: account not found");
-          return { account: existing, transaction: retry };
-        }
         const locked = await transaction
           .select()
           .from(accounts)
           .where(
             inArray(accounts.id, [input.accountId, input.clearingAccountId]),
           )
+          .orderBy(asc(accounts.id))
           .for("update");
         const account = locked.find(({ id }) => id === input.accountId);
         const clearing = locked.find(
           ({ id }) => id === input.clearingAccountId,
         );
+        const { transactionKind, amount } = fundingTerms(input);
+        // A concurrent delivery can finish while we wait for the account locks.
+        const retry = await loadTransaction(transaction, "idempotency_key", input.idempotencyKey);
+        if (retry) {
+          assertFundingMatch(input, retry);
+          const existing = await snapshot(transaction, input.accountId);
+          if (!existing) throw new Error("wallet: account not found");
+          return { account: existing, transaction: retry };
+        }
         if (!account || !clearing) throw new Error("wallet: account not found");
         if (account.status === "closed" || clearing.status !== "active")
           throw new Error("wallet: funding account is unavailable");
         if (input.kind === "funding" && account.status !== "active")
           throw new Error("wallet: funding account is not active");
+        if (options && input.kind === "funding") {
+          checkFundingLimit(input, options.policy, await snapshot(transaction, input.accountId));
+          if (options.direct && !clearing.allow_negative && ((await snapshot(transaction, input.clearingAccountId))?.availableCents ?? 0) < amount)
+            throw new Error("wallet: insufficient available balance");
+        }
         const value: WalletTransaction = {
           createdAt: new Date().toISOString(),
           entries: [

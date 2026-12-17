@@ -54,3 +54,9 @@ allowance and accounting contracts do not depend on them.
 
 `walletPostgresSchemaSql()` supplies a production PostgreSQL journal with a
 deferred database constraint that rejects unbalanced transactions at commit.
+
+## Funding diagnostics and retries
+
+Run `absolute-doctor --wallet --production` to review store selection and installed funding adapters. With Doctor 0.22, save the JSON from `await inspectWalletFunding(store, event)` and run `absolute-doctor --wallet --evidence wallet.json` within one minute. Use the expected event from a verified provider action. This reads a single journal transaction by idempotency key and checks both accounts, both signed amounts, the transaction kind and payment reference. It omits all identifiers, amounts and error text. A match establishes the local journal entry only.
+
+The memory, Postgres and Drizzle stores now check balance limits under the write lock after detecting retries. Custom stores retain preflight checks. Set `atomicFundingPolicy` only when your implementation enforces the supplied policy under lock, including direct funding's clearing balance checks. Run `bun tests/funding-postgres.mjs` after building to test both SQL paths against a disposable Docker database.

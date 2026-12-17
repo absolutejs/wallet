@@ -6,3 +6,4 @@ export * from "./memory";
 export * from "./postgres";
 export * from "./postgres-wallet";
 export * from "./protocols";
+export { inspectWalletFunding } from "./funding";

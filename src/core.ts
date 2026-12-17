@@ -1,3 +1,4 @@
+import { assertFundingMatch, checkFundingLimit, fundingTerms } from "./funding";
 export type Cents = number;
 export type WalletAccountStatus = "active" | "frozen" | "closed";
 export type WalletTransactionKind = "funding" | "purchase" | "sale" | "trade-fee" | "refund" | "chargeback" | "adjustment";
@@ -83,7 +84,9 @@ export interface WalletStore {
   commit(input: Omit<WalletTransaction, "id" | "createdAt"> & { captures?: string[] }): Promise<WalletTransaction>;
   reserve(input: Omit<WalletReservation, "id" | "status" | "createdAt"> & { idempotencyKey: string }): Promise<WalletReservation>;
   release(reservationId: string): Promise<WalletReservation>;
-  applyFundingEvent(input: WalletFundingEvent): Promise<WalletFundingEventResult>;
+  /** Opt in only when limits are checked after replay detection under the account locks. */
+  readonly atomicFundingPolicy?: true;
+  applyFundingEvent(input: WalletFundingEvent, options?: { policy: WalletPolicy; direct?: boolean }): Promise<WalletFundingEventResult>;
   reviewAccountStatus(input: { accountId: string; status: "active" | "frozen" }): Promise<WalletSnapshot>;
 }
 
@@ -125,31 +128,32 @@ export const createWallet = (store: WalletStore, policy: WalletPolicy = steamLik
   listAccounts: (input: { limit: number; prefix?: string }) => store.listAccounts(input),
 
   async fund(input: { accountId: string; clearingAccountId: string; amountCents: Cents; idempotencyKey: string; paymentRef: string }) {
-    const retry = await store.transactionByIdempotencyKey(input.idempotencyKey);
-    if (retry) return retry;
-    if (cents(input.amountCents) < policy.minimumFundingCents) throw new Error("wallet: funding is below the configured minimum");
-    const current = await store.snapshot(input.accountId);
-    if (!current) throw new Error("wallet: account not found");
-    if (current.balanceCents + input.amountCents > policy.maximumBalanceCents) throw new Error("wallet: maximum balance would be exceeded");
-    return store.commit({ idempotencyKey: input.idempotencyKey, kind: "funding", metadata: { paymentRef: input.paymentRef }, entries: [
-      { accountId: input.accountId, amountCents: input.amountCents },
-      { accountId: input.clearingAccountId, amountCents: -input.amountCents },
+    const event = { ...input, kind: "funding" as const };
+    fundingTerms(event);
+    if (store.atomicFundingPolicy)
+      return (await store.applyFundingEvent(event, { policy, direct: true })).transaction;
+    const retry = await store.transactionByIdempotencyKey(event.idempotencyKey);
+    if (retry) { assertFundingMatch(event, retry); return retry; }
+    checkFundingLimit(event, policy, await store.snapshot(event.accountId));
+    const tx = await store.commit({ idempotencyKey: event.idempotencyKey, kind: "funding", metadata: { paymentRef: event.paymentRef }, entries: [
+      { accountId: event.accountId, amountCents: event.amountCents },
+      { accountId: event.clearingAccountId, amountCents: -event.amountCents },
     ] });
+    assertFundingMatch(event, tx);
+    return tx;
   },
 
   async applyFundingEvent(input: WalletFundingEvent) {
-    cents(input.amountCents, "funding event amount");
-    if (input.amountCents === 0)
-      throw new Error("wallet: funding event amount must be positive");
-    if (input.kind === "funding") {
-      if (input.amountCents < policy.minimumFundingCents)
-        throw new Error("wallet: funding is below the configured minimum");
-      const current = await store.snapshot(input.accountId);
-      if (!current) throw new Error("wallet: account not found");
-      if (current.balanceCents + input.amountCents > policy.maximumBalanceCents)
-        throw new Error("wallet: maximum balance would be exceeded");
-    }
-    return store.applyFundingEvent(input);
+    const event = { ...input };
+    fundingTerms(event);
+    if (store.atomicFundingPolicy) return store.applyFundingEvent(event, { policy });
+    // Preserve the original store interface for third-party implementations.
+    const retry = await store.transactionByIdempotencyKey(event.idempotencyKey);
+    if (retry) assertFundingMatch(event, retry);
+    else if (event.kind === "funding") checkFundingLimit(event, policy, await store.snapshot(event.accountId));
+    const result = await store.applyFundingEvent(event);
+    assertFundingMatch(event, result.transaction);
+    return result;
   },
 
   reviewAccountStatus: (accountId: string, status: "active" | "frozen") =>

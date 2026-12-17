@@ -1,3 +1,4 @@
+import { assertFundingMatch, checkFundingLimit, fundingTerms, journalMetadata } from "./funding";
 import {
   assertBalanced,
   type WalletAccount,
@@ -117,7 +118,7 @@ export const createPostgresWalletStore = ({
       id: row.id,
       idempotencyKey: row.idempotency_key,
       kind: row.kind,
-      metadata: row.metadata,
+      metadata: journalMetadata(row.metadata),
       createdAt: iso(row.created_at),
       entries: entries.rows.map((entry) => ({
         accountId: entry.account_id,
@@ -143,31 +144,35 @@ export const createPostgresWalletStore = ({
     };
   };
   return {
-    applyFundingEvent: (input) =>
+    atomicFundingPolicy: true,
+    applyFundingEvent: (input, options) =>
       client.transaction(async (db) => {
-        const retry = await loadTransaction(db, "idempotency_key", input.idempotencyKey);
-        const credit = input.kind === "funding" || input.kind === "dispute-reversal";
-        const amount = credit ? input.amountCents : -input.amountCents;
-        const transactionKind: WalletTransaction["kind"] = input.kind === "dispute" ? "chargeback" : input.kind === "dispute-reversal" ? "adjustment" : input.kind;
-        if (retry) {
-          if (retry.kind !== transactionKind || retry.metadata.paymentRef !== input.paymentRef || retry.entries[0]?.accountId !== input.accountId || retry.entries[0]?.amountCents !== amount)
-            throw new Error("wallet: funding idempotency key was reused with different input");
-          const account = await snapshot(db, input.accountId);
-          if (!account) throw new Error("wallet: account not found");
-          return { account, transaction: retry };
-        }
         const accountIds = [input.accountId, input.clearingAccountId];
         const locked = await db.query<AccountRow>(
-          `SELECT id,owner_id,currency,status,allow_negative,created_at FROM ${n}.accounts WHERE id IN (${placeholders(accountIds.length)}) FOR UPDATE`,
+          `SELECT id,owner_id,currency,status,allow_negative,created_at FROM ${n}.accounts WHERE id IN (${placeholders(accountIds.length)}) ORDER BY id FOR UPDATE`,
           accountIds,
         );
         const account = locked.rows.find((row) => row.id === input.accountId);
         const clearing = locked.rows.find((row) => row.id === input.clearingAccountId);
+        const { transactionKind, amount } = fundingTerms(input);
+        // A concurrent delivery can finish while we wait for the account locks.
+        const retry = await loadTransaction(db, "idempotency_key", input.idempotencyKey);
+        if (retry) {
+          assertFundingMatch(input, retry);
+          const existing = await snapshot(db, input.accountId);
+          if (!existing) throw new Error("wallet: account not found");
+          return { account: existing, transaction: retry };
+        }
         if (!account || !clearing) throw new Error("wallet: account not found");
         if (account.status === "closed" || clearing.status !== "active")
           throw new Error("wallet: funding account is unavailable");
         if (input.kind === "funding" && account.status !== "active")
           throw new Error("wallet: funding account is not active");
+        if (options && input.kind === "funding") {
+          checkFundingLimit(input, options.policy, await snapshot(db, input.accountId));
+          if (options.direct && !clearing.allow_negative && ((await snapshot(db, input.clearingAccountId))?.availableCents ?? 0) < amount)
+            throw new Error("wallet: insufficient available balance");
+        }
         const transaction: WalletTransaction = {
           createdAt: new Date().toISOString(),
           entries: [
@@ -179,8 +184,9 @@ export const createPostgresWalletStore = ({
           kind: transactionKind,
           metadata: { fundingEventKind: input.kind, paymentRef: input.paymentRef },
         };
+        assertBalanced(transaction.entries);
         await db.query(
-          `INSERT INTO ${n}.transactions (id,idempotency_key,kind,metadata,created_at) VALUES ($1,$2,$3,$4::jsonb,$5::timestamptz)`,
+          `INSERT INTO ${n}.transactions (id,idempotency_key,kind,metadata,created_at) VALUES ($1,$2,$3,$4::text::jsonb,$5::timestamptz)`,
           [transaction.id, transaction.idempotencyKey, transaction.kind, JSON.stringify(transaction.metadata), transaction.createdAt],
         );
         for (const [position, entry] of transaction.entries.entries())
@@ -287,7 +293,7 @@ export const createPostgresWalletStore = ({
           createdAt: new Date().toISOString(),
         };
         await db.query(
-          `INSERT INTO ${n}.transactions (id,idempotency_key,kind,metadata,created_at) VALUES ($1,$2,$3,$4::jsonb,$5::timestamptz)`,
+          `INSERT INTO ${n}.transactions (id,idempotency_key,kind,metadata,created_at) VALUES ($1,$2,$3,$4::text::jsonb,$5::timestamptz)`,
           [
             value.id,
             value.idempotencyKey,

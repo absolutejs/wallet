@@ -1,3 +1,4 @@
+import { assertFundingMatch, checkFundingLimit, fundingTerms } from "./funding";
 import { assertBalanced, cents, type WalletAccount, type WalletEntry, type WalletReservation, type WalletSnapshot, type WalletStore, type WalletTransaction } from "./core";
 
 export const createMemoryWalletStore = (): WalletStore => {
@@ -37,15 +38,14 @@ export const createMemoryWalletStore = (): WalletStore => {
     }
   };
   return {
-    applyFundingEvent: (input) => locked(() => {
+    atomicFundingPolicy: true,
+    applyFundingEvent: (input, options) => locked(() => {
       const existingId = ids.get(input.idempotencyKey);
       if (existingId) {
         const transaction = transactions.get(existingId)!;
         const account = snapshot(input.accountId);
         if (!account) throw new Error("wallet: account not found");
-        const expectedAmount = input.kind === "funding" || input.kind === "dispute-reversal" ? input.amountCents : -input.amountCents;
-        if (transaction.kind !== (input.kind === "dispute" ? "chargeback" : input.kind === "dispute-reversal" ? "adjustment" : input.kind) || transaction.metadata.paymentRef !== input.paymentRef || transaction.entries[0]?.accountId !== input.accountId || transaction.entries[0]?.amountCents !== expectedAmount)
-          throw new Error("wallet: funding idempotency key was reused with different input");
+        assertFundingMatch(input, transaction);
         return { account, transaction };
       }
       const account = accounts.get(input.accountId);
@@ -55,8 +55,12 @@ export const createMemoryWalletStore = (): WalletStore => {
         throw new Error("wallet: funding account is unavailable");
       if (input.kind === "funding" && account.status !== "active")
         throw new Error("wallet: funding account is not active");
-      const credit = input.kind === "funding" || input.kind === "dispute-reversal";
-      const amount = credit ? input.amountCents : -input.amountCents;
+      const { transactionKind, amount } = fundingTerms(input);
+      if (options && input.kind === "funding") {
+        checkFundingLimit(input, options.policy, snapshot(input.accountId));
+        if (options.direct && !clearing.allowNegative && snapshot(clearing.id)!.availableCents < amount)
+          throw new Error("wallet: insufficient available balance");
+      }
       const transaction: WalletTransaction = {
         createdAt: new Date().toISOString(),
         entries: [
@@ -65,7 +69,7 @@ export const createMemoryWalletStore = (): WalletStore => {
         ],
         id: `wtx:${++sequence}`,
         idempotencyKey: input.idempotencyKey,
-        kind: input.kind === "dispute" ? "chargeback" : input.kind === "dispute-reversal" ? "adjustment" : input.kind,
+        kind: transactionKind,
         metadata: { fundingEventKind: input.kind, paymentRef: input.paymentRef },
       };
       assertBalanced(transaction.entries);
