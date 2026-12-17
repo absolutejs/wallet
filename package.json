@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/wallet",
-  "version": "0.11.1",
+  "version": "0.12.0",
   "description": "Provider-agnostic, double-entry dollar wallets with reservations, idempotent settlement, and closed-loop marketplace policy for AbsoluteJS apps.",
   "type": "module",
   "license": "BUSL-1.1",
@@ -56,6 +56,7 @@
     "doctorWiring": {
       "contract": 1,
       "evidence": "wallet-funding",
+      "policyEvidence": "wallet-funding-policy",
       "standaloneSlots": [
         "funding"
       ],

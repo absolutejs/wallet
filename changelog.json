@@ -6,6 +6,42 @@
 			"changes": [
 				{
 					"kind": "changed",
+					"summary": "Refresh inferred Drizzle and manifest types for the transaction-aware store without a schema migration.",
+					"symbols": [
+						"walletDrizzleSchema",
+						"manifest"
+					]
+				},
+				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "For custom stores implement withFundingTransaction or a native atomic policy. Non-atomic funding is rejected.",
+						"manual": true
+					},
+					"summary": "Require transactional funding and verify custom store writes before commit.",
+					"symbols": [
+						"WalletStore",
+						"Wallet",
+						"createWallet",
+						"FundingTransaction",
+						"FundingOperations",
+						"inspectWalletFundingPolicy",
+						"postgresFundingTransaction",
+						"createMemoryWalletStore",
+						"createDrizzleWalletStore",
+						"createPostgresWalletStore",
+						"AgentWallet",
+						"createAgentWallet"
+					]
+				}
+			],
+			"date": "2026-12-17",
+			"version": "0.12.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "changed",
 					"summary": "Check both journal entries on funding replay, enforce balance limits under lock and expose read-only funding diagnostics.",
 					"symbols": [
 						"createWallet",

@@ -1,4 +1,4 @@
-import { assertFundingMatch, checkFundingLimit, fundingTerms } from "./funding";
+import { applyWalletFunding } from "./funding";
 export type Cents = number;
 export type WalletAccountStatus = "active" | "frozen" | "closed";
 export type WalletTransactionKind = "funding" | "purchase" | "sale" | "trade-fee" | "refund" | "chargeback" | "adjustment";
@@ -86,6 +86,8 @@ export interface WalletStore {
   release(reservationId: string): Promise<WalletReservation>;
   /** Opt in only when limits are checked after replay detection under the account locks. */
   readonly atomicFundingPolicy?: true;
+  /** Serialize the key and both accounts, pass transaction-bound operations and roll back on rejection. */
+  withFundingTransaction?: import("./funding").FundingTransaction;
   applyFundingEvent(input: WalletFundingEvent, options?: { policy: WalletPolicy; direct?: boolean }): Promise<WalletFundingEventResult>;
   reviewAccountStatus(input: { accountId: string; status: "active" | "frozen" }): Promise<WalletSnapshot>;
 }
@@ -128,32 +130,11 @@ export const createWallet = (store: WalletStore, policy: WalletPolicy = steamLik
   listAccounts: (input: { limit: number; prefix?: string }) => store.listAccounts(input),
 
   async fund(input: { accountId: string; clearingAccountId: string; amountCents: Cents; idempotencyKey: string; paymentRef: string }) {
-    const event = { ...input, kind: "funding" as const };
-    fundingTerms(event);
-    if (store.atomicFundingPolicy)
-      return (await store.applyFundingEvent(event, { policy, direct: true })).transaction;
-    const retry = await store.transactionByIdempotencyKey(event.idempotencyKey);
-    if (retry) { assertFundingMatch(event, retry); return retry; }
-    checkFundingLimit(event, policy, await store.snapshot(event.accountId));
-    const tx = await store.commit({ idempotencyKey: event.idempotencyKey, kind: "funding", metadata: { paymentRef: event.paymentRef }, entries: [
-      { accountId: event.accountId, amountCents: event.amountCents },
-      { accountId: event.clearingAccountId, amountCents: -event.amountCents },
-    ] });
-    assertFundingMatch(event, tx);
-    return tx;
+    return (await applyWalletFunding(store, { ...input, kind: "funding" }, policy, true)).transaction;
   },
 
-  async applyFundingEvent(input: WalletFundingEvent) {
-    const event = { ...input };
-    fundingTerms(event);
-    if (store.atomicFundingPolicy) return store.applyFundingEvent(event, { policy });
-    // Preserve the original store interface for third-party implementations.
-    const retry = await store.transactionByIdempotencyKey(event.idempotencyKey);
-    if (retry) assertFundingMatch(event, retry);
-    else if (event.kind === "funding") checkFundingLimit(event, policy, await store.snapshot(event.accountId));
-    const result = await store.applyFundingEvent(event);
-    assertFundingMatch(event, result.transaction);
-    return result;
+  applyFundingEvent(input: WalletFundingEvent): Promise<WalletFundingEventResult> {
+    return applyWalletFunding(store, input, policy, false);
   },
 
   reviewAccountStatus: (accountId: string, status: "active" | "frozen") =>

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createMemoryWalletStore, createWallet, inspectWalletFunding, walletPostgresSchemaSql } from "../src";
+import { createMemoryWalletStore, createWallet, inspectWalletFunding, inspectWalletFundingPolicy, walletPostgresSchemaSql } from "../src";
 
 const setup = async () => {
   const store = createMemoryWalletStore();
@@ -170,4 +170,16 @@ test("direct funding preserves clearing balance checks and rejects changed retri
  const tx=await wallet.fund(event);
  expect((await wallet.fund(event)).id).toBe(tx.id);
  await expect(wallet.fund({...event,paymentRef:"other"})).rejects.toThrow(/different input/);
+});
+
+
+test("custom stores cannot silently use a preflight followed by an unprotected write",async()=>{
+ const {store}=await setup();
+ const legacy={...store,atomicFundingPolicy:undefined};
+ const wallet=createWallet(legacy);
+ expect(inspectWalletFundingPolicy(legacy).outcome).toBe("unsupported");
+ await expect(wallet.fund(event)).rejects.toThrow(/atomic funding required/);
+ await expect(wallet.applyFundingEvent(event)).rejects.toThrow(/atomic funding required/);
+ expect(await store.history(event.accountId)).toHaveLength(0);
+ expect(inspectWalletFundingPolicy(store).outcome).toBe("native");
 });

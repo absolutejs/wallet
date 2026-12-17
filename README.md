@@ -59,4 +59,14 @@ deferred database constraint that rejects unbalanced transactions at commit.
 
 Run `absolute-doctor --wallet --production` to review store selection and installed funding adapters. With Doctor 0.22, save the JSON from `await inspectWalletFunding(store, event)` and run `absolute-doctor --wallet --evidence wallet.json` within one minute. Use the expected event from a verified provider action. This reads a single journal transaction by idempotency key and checks both accounts, both signed amounts, the transaction kind and payment reference. It omits all identifiers, amounts and error text. A match establishes the local journal entry only.
 
-The memory, Postgres and Drizzle stores now check balance limits under the write lock after detecting retries. Custom stores retain preflight checks. Set `atomicFundingPolicy` only when your implementation enforces the supplied policy under lock, including direct funding's clearing balance checks. Run `bun tests/funding-postgres.mjs` after building to test both SQL paths against a disposable Docker database.
+The memory, Postgres and Drizzle stores now check balance limits under the write lock after detecting retries. As of 0.12, custom stores without atomic funding support reject funding writes before touching the journal. Existing native implementations can keep their atomic policy declaration. For other stores, implement `withFundingTransaction(scope, run)` with serializable access to both accounts and the operation key, transaction-bound reads and writes, and rollback on rejection. All writers must use compatible locking. A process-local mutex is insufficient across replicas.
+
+```ts
+const store = {
+  ...customStore,
+  withFundingTransaction: postgresFundingTransaction(client, db => bindMyStore(db)),
+};
+const wallet = createWallet(store);
+```
+
+The Postgres helper uses transaction-scoped advisory locks and requires that the bound store use the supplied connection. Direct funding uses commit and provider events use applyFundingEvent. Wallet verifies the journal and both balance changes before the transaction commits. Save `inspectWalletFundingPolicy(store)` as JSON and use `absolute doctor --wallet --evidence policy.json` to check which path is selected. The report describes capabilities, not a concurrency test. Set `atomicFundingPolicy` only when your implementation enforces the supplied policy under lock, including direct funding's clearing balance checks. Run `bun tests/funding-postgres.mjs` after building to test both SQL paths against a disposable Docker database.

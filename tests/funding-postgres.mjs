@@ -8,6 +8,8 @@ import {
   createDrizzleWalletStore,
   createWallet,
   inspectWalletFunding,
+  inspectWalletFundingPolicy,
+  postgresFundingTransaction,
   walletPostgresSchemaSql,
 } from "../dist/index.js";
 const password = crypto.randomUUID();
@@ -47,16 +49,50 @@ try {
     "postgres://postgres:" + password + "@127.0.0.1:" + port + "/postgres",
   );
   try {
-    for (const namespace of ["native_wallet", "drizzle_wallet"]) {
+    for (const namespace of [
+      "native_wallet",
+      "drizzle_wallet",
+      "custom_wallet",
+    ]) {
       await sql.unsafe(walletPostgresSchemaSql(namespace)).simple();
-      const store =
-        namespace === "native_wallet"
+      let store =
+        namespace !== "drizzle_wallet"
           ? createPostgresWalletStore({
               client: createBunSqlWalletClient(sql),
               namespace,
             })
           : createDrizzleWalletStore(drizzle({ client: sql }), { namespace });
-      const wallet = createWallet(store);
+      let corrupt = false;
+      const custom = () => ({
+        ...store,
+        atomicFundingPolicy: undefined,
+        withFundingTransaction: postgresFundingTransaction(
+          createBunSqlWalletClient(sql),
+          (client) => {
+            const bound = createPostgresWalletStore({ client, namespace });
+            return {
+              ...bound,
+              applyFundingEvent: async (input) => {
+                const result = await bound.applyFundingEvent(input);
+                if (corrupt) result.transaction.entries[1].amountCents = 0;
+                return result;
+              },
+            };
+          },
+        ),
+      });
+      const wallet = createWallet(
+        namespace === "custom_wallet" ? custom() : store,
+      );
+      const other = createWallet(
+        namespace === "custom_wallet" ? custom() : store,
+      );
+      if (namespace === "custom_wallet")
+        assert.equal(
+          inspectWalletFundingPolicy(wallet.store).outcome,
+          "transaction",
+        );
+
       await wallet.createAccount("buyer");
       await store.createAccount({
         id: "clearing",
@@ -74,9 +110,22 @@ try {
         kind: "funding",
         paymentRef: "private",
       };
+      if (namespace === "custom_wallet") {
+        corrupt = true;
+        await assert.rejects(
+          wallet.applyFundingEvent(input),
+          /different input/,
+        );
+        assert.equal((await wallet.snapshot(input.accountId)).balanceCents, 0);
+        assert.equal(
+          (await inspectWalletFunding(store, input)).outcome,
+          "missing",
+        );
+        corrupt = false;
+      }
       const credits = await Promise.all([
         wallet.applyFundingEvent(input),
-        wallet.applyFundingEvent(input),
+        other.applyFundingEvent(input),
       ]);
       assert.equal(credits[0].transaction.id, credits[1].transaction.id);
       const [stored] = await sql.unsafe(
@@ -99,8 +148,12 @@ try {
         /maximum balance/,
       );
       const results = await Promise.allSettled(
-        ["three", "four"].map((idempotencyKey) =>
-          wallet.fund({ ...input, amountCents: 90000, idempotencyKey }),
+        ["three", "four"].map((idempotencyKey, i) =>
+          (i ? other : wallet).fund({
+            ...input,
+            amountCents: 90000,
+            idempotencyKey,
+          }),
         ),
       );
       assert.equal(results.filter((x) => x.status === "fulfilled").length, 1);
