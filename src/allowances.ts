@@ -1,4 +1,10 @@
 import {
+  recordWalletFailure,
+  recordWalletProblem,
+  recordWalletSuccess,
+  watchWalletCalls,
+} from "./healthLog";
+import {
   digest,
   type ActionDecision,
   type Agency,
@@ -343,10 +349,28 @@ export const createAgentWallet = ({
   store,
   wallet,
 }: AgentWalletOptions) => {
+  // Recorded for `@absolutejs/wallet/health`.
+  const allowances = watchWalletCalls("store", store);
+  const mandateSigner = watchWalletCalls("signer", signer);
+  /* One outcome per verification: a signature that doesn't verify is the
+   * signer failing its job (usually a changed key), not a working call. */
+  const verifyMandate = async (digest: string, signature: string) => {
+    let valid: boolean;
+    try {
+      valid = await signer.verify(digest, signature);
+    } catch (error) {
+      recordWalletFailure("signer", "verify", error);
+      throw error;
+    }
+    if (valid) recordWalletSuccess("signer", "verify");
+    else recordWalletProblem("signer", "verify", "signature");
+    return valid;
+  };
+
   const quoteSpend = async (request: AgentSpendRequest) => {
-    const allowance = await store.allowance(request.allowanceId);
+    const allowance = await allowances.allowance(request.allowanceId);
     if (!allowance) throw new Error("wallet: allowance not found");
-    const mandates = await store.mandatesForAllowance(request.allowanceId);
+    const mandates = await allowances.mandatesForAllowance(request.allowanceId);
     requireAllowed(allowance, request, mandates, now());
 
     return {
@@ -362,7 +386,7 @@ export const createAgentWallet = ({
     request: AgentSpendRequest,
     options: AgentSpendRequestOptions = {},
   ): Promise<SpendRequestResult> => {
-    const retry = await store.mandateByIdempotencyKey(
+    const retry = await allowances.mandateByIdempotencyKey(
       request.allowanceId,
       request.idempotencyKey,
     );
@@ -375,9 +399,9 @@ export const createAgentWallet = ({
     }
     if (options.mandateId !== undefined && !options.mandateId.trim())
       throw new Error("wallet: mandate identity must be non-empty");
-    const allowance = await store.allowance(request.allowanceId);
+    const allowance = await allowances.allowance(request.allowanceId);
     if (!allowance) throw new Error("wallet: allowance not found");
-    const mandates = await store.mandatesForAllowance(request.allowanceId);
+    const mandates = await allowances.mandatesForAllowance(request.allowanceId);
     requireAllowed(allowance, request, mandates, now());
     const reservation = await wallet.reserve({
       accountId: allowance.accountId,
@@ -397,14 +421,14 @@ export const createAgentWallet = ({
         createdAt: now().toISOString(),
         mandateId: options.mandateId ?? `mandate:${crypto.randomUUID()}`,
         reservationId: reservation.id,
-        signature: await signer.sign(bindingDigest),
+        signature: await mandateSigner.sign(bindingDigest),
         status: "active",
       };
       if (request.amountCents > allowance.autoApproveUpToCents) {
         if (!agency) {
           throw new Error("wallet: agency approval is not configured");
         }
-        const requested = await agency.enforcement.request({
+        const requested = await watchWalletCalls("approvals", agency.enforcement).request({
           action: "wallet.spend",
           actor: await agency.actor(request),
           effects: ["purchase", "transfer", "external-network"],
@@ -433,11 +457,11 @@ export const createAgentWallet = ({
         }
         mandate.status =
           requested.decision.kind === "allow" ? "active" : "pending_approval";
-        await store.saveMandate(mandate);
+        await allowances.saveMandate(mandate);
 
         return { decision: requested.decision, mandate };
       }
-      await store.saveMandate(mandate);
+      await allowances.saveMandate(mandate);
 
       return { mandate };
     } catch (error) {
@@ -450,12 +474,12 @@ export const createAgentWallet = ({
     request: AgentSpendRequest,
     options?: AgentSpendRequestOptions,
   ) =>
-    store.withAllowanceLock(request.allowanceId, () =>
+    allowances.withAllowanceLock(request.allowanceId, () =>
       requestSpendUnlocked(request, options),
     );
 
   const loadValidMandate = async (mandateId: string) => {
-    const mandate = await store.mandate(mandateId);
+    const mandate = await allowances.mandate(mandateId);
     if (!mandate) throw new Error("wallet: spend mandate not found");
     if (!["active", "pending_approval"].includes(mandate.status))
       throw new Error("wallet: spend mandate is not active");
@@ -464,7 +488,7 @@ export const createAgentWallet = ({
     const expected = await mandateBinding(mandate);
     if (
       expected !== mandate.bindingDigest ||
-      !(await signer.verify(expected, mandate.signature))
+      !(await verifyMandate(expected, mandate.signature))
     )
       throw new Error("wallet: invalid spend mandate signature");
 
@@ -490,7 +514,7 @@ export const createAgentWallet = ({
         "wallet: capture does not exactly match the spend mandate",
       );
     }
-    const allowance = await store.allowance(mandate.allowanceId);
+    const allowance = await allowances.allowance(mandate.allowanceId);
     if (!allowance) throw new Error("wallet: allowance not found");
     const sellerAccountId = await resolveMerchantAccount(mandate.merchantId);
     const executeSettlement = () =>
@@ -506,9 +530,9 @@ export const createAgentWallet = ({
     let transaction: WalletTransaction;
     if (mandate.agencyActionId) {
       if (!agency) throw new Error("wallet: agency approval is not configured");
-      const lease = await agency.enforcement.issueLease(mandate.agencyActionId);
+      const lease = await watchWalletCalls("approvals", agency.enforcement).issueLease(mandate.agencyActionId);
       transaction = (
-        await agency.enforcement.execute({
+        await watchWalletCalls("approvals", agency.enforcement).execute({
           executor: `wallet:${mandate.merchantId}`,
           leaseId: lease.leaseId,
           run: executeSettlement,
@@ -522,7 +546,7 @@ export const createAgentWallet = ({
       capturedTransactionId: transaction.id,
       status: "captured" as const,
     };
-    await store.saveMandate(captured);
+    await allowances.saveMandate(captured);
 
     return { mandate: captured, transaction };
   };
@@ -538,7 +562,7 @@ export const createAgentWallet = ({
     paymentRef: string;
     provider: string;
   }) => {
-    const mandate = await store.mandate(input.mandateId);
+    const mandate = await allowances.mandate(input.mandateId);
     if (!mandate) throw new Error("wallet: spend mandate not found");
     if (!["active", "pending_approval", "captured"].includes(mandate.status))
       throw new Error("wallet: spend mandate is not capturable");
@@ -547,7 +571,7 @@ export const createAgentWallet = ({
     const expected = await mandateBinding(mandate);
     if (
       expected !== mandate.bindingDigest ||
-      !(await signer.verify(expected, mandate.signature))
+      !(await verifyMandate(expected, mandate.signature))
     )
       throw new Error("wallet: invalid spend mandate signature");
     if (
@@ -559,7 +583,7 @@ export const createAgentWallet = ({
       throw new Error(
         "wallet: external capture does not exactly match the spend mandate",
       );
-    const allowance = await store.allowance(mandate.allowanceId);
+    const allowance = await allowances.allowance(mandate.allowanceId);
     if (!allowance) throw new Error("wallet: allowance not found");
     const executeSettlement = () =>
       wallet.captureExternalSpend({
@@ -581,9 +605,9 @@ export const createAgentWallet = ({
         );
     } else if (mandate.agencyActionId) {
       if (!agency) throw new Error("wallet: agency approval is not configured");
-      const lease = await agency.enforcement.issueLease(mandate.agencyActionId);
+      const lease = await watchWalletCalls("approvals", agency.enforcement).issueLease(mandate.agencyActionId);
       transaction = (
-        await agency.enforcement.execute({
+        await watchWalletCalls("approvals", agency.enforcement).execute({
           executor: `wallet:${mandate.merchantId}`,
           leaseId: lease.leaseId,
           run: executeSettlement,
@@ -597,7 +621,7 @@ export const createAgentWallet = ({
       capturedTransactionId: transaction.id,
       status: "captured" as const,
     };
-    await store.saveMandate(captured);
+    await allowances.saveMandate(captured);
 
     return { mandate: captured, transaction };
   };
@@ -606,20 +630,20 @@ export const createAgentWallet = ({
     const mandate = await loadValidMandate(mandateId);
     const reservation = await wallet.store.release(mandate.reservationId);
     const cancelled = { ...mandate, status: "cancelled" as const };
-    await store.saveMandate(cancelled);
+    await allowances.saveMandate(cancelled);
 
     return { mandate: cancelled, reservation };
   };
 
   const refundSpend = async (mandateId: string) => {
-    const mandate = await store.mandate(mandateId);
+    const mandate = await allowances.mandate(mandateId);
     if (
       !mandate ||
       mandate.status !== "captured" ||
       !mandate.capturedTransactionId
     )
       throw new Error("wallet: mandate is not captured");
-    const allowance = await store.allowance(mandate.allowanceId);
+    const allowance = await allowances.allowance(mandate.allowanceId);
     if (!allowance) throw new Error("wallet: allowance not found");
     const transaction = await wallet.refundSale({
       buyerAccountId: allowance.accountId,
@@ -630,7 +654,7 @@ export const createAgentWallet = ({
       sellerAccountId: await resolveMerchantAccount(mandate.merchantId),
     });
     const refunded = { ...mandate, status: "refunded" as const };
-    await store.saveMandate(refunded);
+    await allowances.saveMandate(refunded);
 
     return { mandate: refunded, transaction };
   };
@@ -642,14 +666,14 @@ export const createAgentWallet = ({
     paymentRef: string;
     provider: string;
   }) => {
-    const mandate = await store.mandate(input.mandateId);
+    const mandate = await allowances.mandate(input.mandateId);
     if (
       !mandate ||
       !["captured", "refunded"].includes(mandate.status) ||
       !mandate.capturedTransactionId
     )
       throw new Error("wallet: mandate is not externally captured");
-    const allowance = await store.allowance(mandate.allowanceId);
+    const allowance = await allowances.allowance(mandate.allowanceId);
     if (!allowance) throw new Error("wallet: allowance not found");
     const purchase = await wallet.store.transactionByIdempotencyKey(
       `capture-external:${mandate.idempotencyKey}`,
@@ -671,7 +695,7 @@ export const createAgentWallet = ({
       provider: input.provider,
     });
     const refunded = { ...mandate, status: "refunded" as const };
-    await store.saveMandate(refunded);
+    await allowances.saveMandate(refunded);
 
     return { mandate: refunded, transaction };
   };

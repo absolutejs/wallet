@@ -55,6 +55,30 @@ allowance and accounting contracts do not depend on them.
 `walletPostgresSchemaSql()` supplies a production PostgreSQL journal with a
 deferred database constraint that rejects unbalanced transactions at commit.
 
+## Health checks
+
+`@absolutejs/wallet/health` gives `@absolutejs/health` six described checks. All are for the team.
+
+```ts
+import { createHealthChecker } from "@absolutejs/health";
+import { createWalletHealthChecks } from "@absolutejs/wallet/health";
+
+const checker = createHealthChecker({ checks: createWalletHealthChecks() });
+```
+
+Nothing to wire: `createWallet` and `createAgentWallet` record their store, funding events, mandate signer and approval agency. The wallet refusing (a balance too low, a limit reached, an account frozen, the agency saying no) is the ledger working and doesn't count. No message holds an account, amount or reference.
+
+| Check | Fails or warns when |
+| --- | --- |
+| `wallet_store` | The ledger's database fails. A refused login or a read-only database fails at once; 3 in a row, or half of 5 or more, fails. |
+| `wallet_funding` | Funding, refund or dispute events can't be applied, so money paid in isn't credited. |
+| `wallet_integrity` | The ledger disagrees with itself (an unbalanced journal, balances that don't match it, a lost account). Fails at once for the window, with no start-up grace. |
+| `wallet_funding_policy` | Warns when a store checks funding limits outside the funding transaction (no `withFundingTransaction` or `atomicFundingPolicy`). |
+| `wallet_signer` | Spend mandates can't be signed, or stop verifying (usually a changed signing key). |
+| `wallet_approvals` | The approval agency can't be reached. |
+
+Options: `windowMs` (15 min), `failAfter` (3), `graceMs` (2 min), `exclude`, `describe` and `group`. `@absolutejs/health` is an optional peer.
+
 ## Funding diagnostics and retries
 
 Run `absolute-doctor --wallet --production` to review store selection and installed funding adapters. With Doctor 0.22, save the JSON from `await inspectWalletFunding(store, event)` and run `absolute-doctor --wallet --evidence wallet.json` within one minute. Use the expected event from a verified provider action. This reads a single journal transaction by idempotency key and checks both accounts, both signed amounts, the transaction kind and payment reference. It omits all identifiers, amounts and error text. A match establishes the local journal entry only.

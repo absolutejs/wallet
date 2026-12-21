@@ -1,4 +1,5 @@
-import { applyWalletFunding } from "./funding";
+import { recordWalletFundingPolicy, watchWallet, watchWalletCalls } from "./healthLog";
+import { applyWalletFunding, inspectWalletFundingPolicy } from "./funding";
 export type Cents = number;
 export type WalletAccountStatus = "active" | "frozen" | "closed";
 export type WalletTransactionKind = "funding" | "purchase" | "sale" | "trade-fee" | "refund" | "chargeback" | "adjustment";
@@ -120,44 +121,49 @@ export const sellerFee = (grossCents: Cents, bps: number) => {
 export const formatWalletMoney = (amountCents: Cents, currency = "USD") =>
   new Intl.NumberFormat("en-US", { style: "currency", currency }).format(amountCents / 100);
 
-export const createWallet = (store: WalletStore, policy: WalletPolicy = steamLikeWalletPolicy) => ({
+export const createWallet = (store: WalletStore, policy: WalletPolicy = steamLikeWalletPolicy) => {
+  // Every store call, and each store's funding policy, is recorded for
+  // `@absolutejs/wallet/health`.
+  recordWalletFundingPolicy(store, inspectWalletFundingPolicy(store).outcome);
+  const ledger = watchWalletCalls("store", store);
+  return {
   policy,
-  store,
+  store: ledger,
 
-  createAccount: async (ownerId: string, id = `wallet:${ownerId}`) => store.createAccount({ id, ownerId, currency: policy.currency, status: "active", createdAt: new Date().toISOString() }),
-  snapshot: (accountId: string) => store.snapshot(accountId),
-  history: (accountId: string, limit?: number) => store.history(accountId, limit),
-  listAccounts: (input: { limit: number; prefix?: string }) => store.listAccounts(input),
+  createAccount: async (ownerId: string, id = `wallet:${ownerId}`) => ledger.createAccount({ id, ownerId, currency: policy.currency, status: "active", createdAt: new Date().toISOString() }),
+  snapshot: (accountId: string) => ledger.snapshot(accountId),
+  history: (accountId: string, limit?: number) => ledger.history(accountId, limit),
+  listAccounts: (input: { limit: number; prefix?: string }) => ledger.listAccounts(input),
 
   async fund(input: { accountId: string; clearingAccountId: string; amountCents: Cents; idempotencyKey: string; paymentRef: string }) {
-    return (await applyWalletFunding(store, { ...input, kind: "funding" }, policy, true)).transaction;
+    return (await watchWallet("funding", "funding", () => applyWalletFunding(ledger, { ...input, kind: "funding" }, policy, true))).transaction;
   },
 
   applyFundingEvent(input: WalletFundingEvent): Promise<WalletFundingEventResult> {
-    return applyWalletFunding(store, input, policy, false);
+    return watchWallet("funding", input.kind, () => applyWalletFunding(ledger, input, policy, false));
   },
 
   reviewAccountStatus: (accountId: string, status: "active" | "frozen") =>
-    store.reviewAccountStatus({ accountId, status }),
+    ledger.reviewAccountStatus({ accountId, status }),
 
   async reserve(input: { accountId: string; amountCents: Cents; idempotencyKey: string; purpose: string; expiresAt?: string | null }) {
     if (cents(input.amountCents) === 0) throw new Error("wallet: reservation must be positive");
-    return store.reserve({ ...input, expiresAt: input.expiresAt ?? null });
+    return ledger.reserve({ ...input, expiresAt: input.expiresAt ?? null });
   },
 
   async settleSale(input: { buyerAccountId: string; sellerAccountId: string; revenueAccountId: string; grossCents: Cents; idempotencyKey: string; assetId: string; reservationId?: string }) {
-    const retry = await store.transactionByIdempotencyKey(input.idempotencyKey);
+    const retry = await ledger.transactionByIdempotencyKey(input.idempotencyKey);
     if (retry) return retry;
     if (input.grossCents > policy.maximumTransactionCents) throw new Error("wallet: maximum transaction would be exceeded");
     const fee = sellerFee(input.grossCents, policy.sellerFeeBps);
-    const seller = await store.snapshot(input.sellerAccountId);
+    const seller = await ledger.snapshot(input.sellerAccountId);
     if (!seller) throw new Error("wallet: seller account not found");
     if (seller.balanceCents + fee.sellerNetCents > policy.maximumBalanceCents) throw new Error("wallet: seller maximum balance would be exceeded");
     if (input.reservationId) {
-      const reservation = await store.reservation(input.reservationId);
+      const reservation = await ledger.reservation(input.reservationId);
       if (!reservation || reservation.status !== "active" || reservation.accountId !== input.buyerAccountId || reservation.amountCents !== input.grossCents) throw new Error("wallet: reservation does not exactly cover this buyer and sale");
     }
-    return store.commit({ idempotencyKey: input.idempotencyKey, kind: "sale", metadata: { assetId: input.assetId }, ...(input.reservationId ? { captures: [input.reservationId] } : {}), entries: [
+    return ledger.commit({ idempotencyKey: input.idempotencyKey, kind: "sale", metadata: { assetId: input.assetId }, ...(input.reservationId ? { captures: [input.reservationId] } : {}), entries: [
       { accountId: input.buyerAccountId, amountCents: -fee.grossCents },
       { accountId: input.sellerAccountId, amountCents: fee.sellerNetCents },
       { accountId: input.revenueAccountId, amountCents: fee.feeCents },
@@ -172,7 +178,7 @@ export const createWallet = (store: WalletStore, policy: WalletPolicy = steamLik
       { accountId: input.accountId, amountCents: -input.amountCents },
       { accountId: input.clearingAccountId, amountCents: input.amountCents },
     ];
-    const retry = await store.transactionByIdempotencyKey(input.idempotencyKey);
+    const retry = await ledger.transactionByIdempotencyKey(input.idempotencyKey);
     if (retry) {
       if (
         retry.kind !== "purchase" ||
@@ -184,10 +190,10 @@ export const createWallet = (store: WalletStore, policy: WalletPolicy = steamLik
         throw new Error("wallet: external spend idempotency key was reused with different input");
       return retry;
     }
-    const reservation = await store.reservation(input.reservationId);
+    const reservation = await ledger.reservation(input.reservationId);
     if (!reservation || reservation.status !== "active" || reservation.accountId !== input.accountId || reservation.amountCents !== input.amountCents)
       throw new Error("wallet: reservation does not exactly cover this external spend");
-    return store.commit({
+    return ledger.commit({
       captures: [input.reservationId],
       entries: expectedEntries,
       idempotencyKey: input.idempotencyKey,
@@ -203,7 +209,7 @@ export const createWallet = (store: WalletStore, policy: WalletPolicy = steamLik
       { accountId: input.accountId, amountCents: input.amountCents },
       { accountId: input.clearingAccountId, amountCents: -input.amountCents },
     ];
-    const retry = await store.transactionByIdempotencyKey(input.idempotencyKey);
+    const retry = await ledger.transactionByIdempotencyKey(input.idempotencyKey);
     if (retry) {
       if (
         retry.kind !== "refund" ||
@@ -216,7 +222,7 @@ export const createWallet = (store: WalletStore, policy: WalletPolicy = steamLik
         throw new Error("wallet: external refund idempotency key was reused with different input");
       return retry;
     }
-    return store.commit({
+    return ledger.commit({
       entries: expectedEntries,
       idempotencyKey: input.idempotencyKey,
       kind: "refund",
@@ -230,27 +236,28 @@ export const createWallet = (store: WalletStore, policy: WalletPolicy = steamLik
   },
 
   async chargeTradeFees(input: { accountIds: string[]; revenueAccountId: string; idempotencyKey: string; tradeId: string }) {
-    const retry = await store.transactionByIdempotencyKey(input.idempotencyKey);
+    const retry = await ledger.transactionByIdempotencyKey(input.idempotencyKey);
     if (retry) return retry;
     if (input.accountIds.length === 0) throw new Error("wallet: trade needs at least one paying participant");
     if (new Set(input.accountIds).size !== input.accountIds.length) throw new Error("wallet: each trade participant may be charged only once");
     const total = policy.tradeFeeCents * input.accountIds.length;
-    return store.commit({ idempotencyKey: input.idempotencyKey, kind: "trade-fee", metadata: { tradeId: input.tradeId }, entries: [
+    return ledger.commit({ idempotencyKey: input.idempotencyKey, kind: "trade-fee", metadata: { tradeId: input.tradeId }, entries: [
       ...input.accountIds.map((accountId) => ({ accountId, amountCents: -policy.tradeFeeCents })),
       { accountId: input.revenueAccountId, amountCents: total },
     ] });
   },
 
   async refundSale(input: { buyerAccountId: string; sellerAccountId: string; revenueAccountId: string; grossCents: Cents; idempotencyKey: string; originalSaleId: string }) {
-    const retry = await store.transactionByIdempotencyKey(input.idempotencyKey);
+    const retry = await ledger.transactionByIdempotencyKey(input.idempotencyKey);
     if (retry) return retry;
     const fee = sellerFee(input.grossCents, policy.sellerFeeBps);
-    return store.commit({ idempotencyKey: input.idempotencyKey, kind: "refund", metadata: { originalSaleId: input.originalSaleId }, entries: [
+    return ledger.commit({ idempotencyKey: input.idempotencyKey, kind: "refund", metadata: { originalSaleId: input.originalSaleId }, entries: [
       { accountId: input.buyerAccountId, amountCents: fee.grossCents },
       { accountId: input.sellerAccountId, amountCents: -fee.sellerNetCents },
       { accountId: input.revenueAccountId, amountCents: -fee.feeCents },
     ] });
   },
-});
+  };
+};
 
 export type Wallet = ReturnType<typeof createWallet>;
