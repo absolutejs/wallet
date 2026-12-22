@@ -534,6 +534,7 @@ export const createAgentWallet = ({
       transaction = (
         await watchWalletCalls("approvals", agency.enforcement).execute({
           executor: `wallet:${mandate.merchantId}`,
+          actionId: mandate.agencyActionId,
           leaseId: lease.leaseId,
           run: executeSettlement,
         })
@@ -609,6 +610,7 @@ export const createAgentWallet = ({
       transaction = (
         await watchWalletCalls("approvals", agency.enforcement).execute({
           executor: `wallet:${mandate.merchantId}`,
+          actionId: mandate.agencyActionId,
           leaseId: lease.leaseId,
           run: executeSettlement,
         })

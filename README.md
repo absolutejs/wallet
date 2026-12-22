@@ -94,3 +94,7 @@ const wallet = createWallet(store);
 ```
 
 The Postgres helper uses transaction-scoped advisory locks and requires that the bound store use the supplied connection. Direct funding uses commit and provider events use applyFundingEvent. Wallet verifies the journal and both balance changes before the transaction commits. Save `inspectWalletFundingPolicy(store)` as JSON and use `absolute doctor --wallet --evidence policy.json` to check which path is selected. The report describes capabilities, not a concurrency test. Set `atomicFundingPolicy` only when your implementation enforces the supplied policy under lock, including direct funding's clearing balance checks. Run `bun tests/funding-postgres.mjs` after building to test both SQL paths against a disposable Docker database.
+
+## Migration to 0.14.0
+
+Use Agency 0.9 with a tenant-bound instance, operation authorization, trusted live policy revision and protected results. Review legacy pending actions offline and reissue approvals. Reuse a stable business key and exact inputs. Never automatically resubmit uncertain work.

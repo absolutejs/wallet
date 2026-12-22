@@ -1,3 +1,4 @@
+import {createMemoryAgencyResults} from "@absolutejs/agency"
 import { describe, expect, test } from "bun:test";
 import {
   createAgency,
@@ -62,7 +63,7 @@ const setup = async (policy?: PolicyDecisionPoint) => {
     weeklyLimitCents: 3_000,
   });
   const agency = policy
-    ? createAgency({ policy, store: createMemoryAgencyStore() })
+    ? createAgency({tenantId:"fixture",policyRevision:()=>"v1",authorize:()=>true,results:createMemoryAgencyResults(), policy, store: createMemoryAgencyStore() })
     : undefined;
   const agentWallet = createAgentWallet({
     agency:

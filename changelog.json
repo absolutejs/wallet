@@ -5,6 +5,23 @@
 		{
 			"changes": [
 				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Use Agency 0.9 with a tenant-bound instance, operation authorization, trusted live policy revision and protected results. Review legacy pending actions offline and reissue approvals. Reuse a stable business key and exact inputs. Never automatically resubmit uncertain work.",
+						"manual": true
+					},
+					"summary": "Migrate to tenant-scoped Agency 0.9 with fenced execution and protected result replay.",
+					"symbols": [
+						"createAgentWallet"
+					]
+				}
+			],
+			"date": "2026-12-22",
+			"version": "0.14.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Health watching no longer breaks frozen dependencies: a store passed through Object.freeze threw a TypeError on its first method call once wrapped, because a proxy must return a frozen object's methods unchanged. The watcher now stands on an object that inherits from the dependency"
 				}
