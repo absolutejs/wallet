@@ -1,4 +1,10 @@
-import { assertFundingMatch, checkFundingLimit, fundingTerms, journalMetadata } from "./funding";
+import { tablesOf, type WalletTables } from "./tables";
+import {
+  assertFundingMatch,
+  checkFundingLimit,
+  fundingTerms,
+  journalMetadata,
+} from "./funding";
 import {
   assertBalanced,
   type WalletAccount,
@@ -9,11 +15,6 @@ import {
 } from "./core";
 import { walletPostgresSnapshotSql, type WalletSqlClient } from "./postgres";
 
-const safe = (value: string) => {
-  if (!/^[a-z][a-z0-9_]*$/i.test(value))
-    throw new Error("wallet: PostgreSQL namespace must be a simple identifier");
-  return value;
-};
 const placeholders = (count: number, start = 1) =>
   Array.from({ length: count }, (_, index) => `$${start + index}`).join(",");
 const iso = (value: Date | string) =>
@@ -68,13 +69,13 @@ export const createPostgresWalletStore = ({
   namespace = "wallet",
 }: {
   client: WalletSqlClient;
-  namespace?: string;
+  namespace?: WalletTables;
 }): WalletStore => {
-  const n = safe(namespace);
+  const { at } = tablesOf(namespace);
   const loadAccount = async (db: WalletSqlClient, id: string) => {
     const row = (
       await db.query<AccountRow>(
-        `SELECT id,owner_id,currency,status,allow_negative,created_at FROM ${n}.accounts WHERE id=$1`,
+        `SELECT id,owner_id,currency,status,allow_negative,created_at FROM ${at}accounts WHERE id=$1`,
         [id],
       )
     ).rows[0];
@@ -83,7 +84,7 @@ export const createPostgresWalletStore = ({
   const loadReservation = async (db: WalletSqlClient, id: string) => {
     const row = (
       await db.query<ReservationRow>(
-        `SELECT id,account_id,amount_cents,status,purpose,expires_at,created_at FROM ${n}.reservations WHERE id=$1`,
+        `SELECT id,account_id,amount_cents,status,purpose,expires_at,created_at FROM ${at}reservations WHERE id=$1`,
         [id],
       )
     ).rows[0];
@@ -102,7 +103,7 @@ export const createPostgresWalletStore = ({
         metadata: Record<string, string>;
         created_at: Date | string;
       }>(
-        `SELECT id,idempotency_key,kind,metadata,created_at FROM ${n}.transactions WHERE ${field}=$1`,
+        `SELECT id,idempotency_key,kind,metadata,created_at FROM ${at}transactions WHERE ${field}=$1`,
         [value],
       )
     ).rows[0];
@@ -111,7 +112,7 @@ export const createPostgresWalletStore = ({
       account_id: string;
       amount_cents: bigint | number | string;
     }>(
-      `SELECT account_id,amount_cents FROM ${n}.entries WHERE transaction_id=$1 ORDER BY position`,
+      `SELECT account_id,amount_cents FROM ${at}entries WHERE transaction_id=$1 ORDER BY position`,
       [row.id],
     );
     return {
@@ -131,7 +132,7 @@ export const createPostgresWalletStore = ({
     id: string,
   ): Promise<WalletSnapshot | null> => {
     const row = (
-      await db.query<SnapshotRow>(walletPostgresSnapshotSql(n), [id])
+      await db.query<SnapshotRow>(walletPostgresSnapshotSql(namespace), [id])
     ).rows[0];
     if (!row) return null;
     const balanceCents = cents(row.balance_cents);
@@ -149,14 +150,20 @@ export const createPostgresWalletStore = ({
       client.transaction(async (db) => {
         const accountIds = [input.accountId, input.clearingAccountId];
         const locked = await db.query<AccountRow>(
-          `SELECT id,owner_id,currency,status,allow_negative,created_at FROM ${n}.accounts WHERE id IN (${placeholders(accountIds.length)}) ORDER BY id FOR UPDATE`,
+          `SELECT id,owner_id,currency,status,allow_negative,created_at FROM ${at}accounts WHERE id IN (${placeholders(accountIds.length)}) ORDER BY id FOR UPDATE`,
           accountIds,
         );
         const account = locked.rows.find((row) => row.id === input.accountId);
-        const clearing = locked.rows.find((row) => row.id === input.clearingAccountId);
+        const clearing = locked.rows.find(
+          (row) => row.id === input.clearingAccountId,
+        );
         const { transactionKind, amount } = fundingTerms(input);
         // A concurrent delivery can finish while we wait for the account locks.
-        const retry = await loadTransaction(db, "idempotency_key", input.idempotencyKey);
+        const retry = await loadTransaction(
+          db,
+          "idempotency_key",
+          input.idempotencyKey,
+        );
         if (retry) {
           assertFundingMatch(input, retry);
           const existing = await snapshot(db, input.accountId);
@@ -169,8 +176,17 @@ export const createPostgresWalletStore = ({
         if (input.kind === "funding" && account.status !== "active")
           throw new Error("wallet: funding account is not active");
         if (options && input.kind === "funding") {
-          checkFundingLimit(input, options.policy, await snapshot(db, input.accountId));
-          if (options.direct && !clearing.allow_negative && ((await snapshot(db, input.clearingAccountId))?.availableCents ?? 0) < amount)
+          checkFundingLimit(
+            input,
+            options.policy,
+            await snapshot(db, input.accountId),
+          );
+          if (
+            options.direct &&
+            !clearing.allow_negative &&
+            ((await snapshot(db, input.clearingAccountId))?.availableCents ??
+              0) < amount
+          )
             throw new Error("wallet: insufficient available balance");
         }
         const transaction: WalletTransaction = {
@@ -182,29 +198,41 @@ export const createPostgresWalletStore = ({
           id: `wtx:${crypto.randomUUID()}`,
           idempotencyKey: input.idempotencyKey,
           kind: transactionKind,
-          metadata: { fundingEventKind: input.kind, paymentRef: input.paymentRef },
+          metadata: {
+            fundingEventKind: input.kind,
+            paymentRef: input.paymentRef,
+          },
         };
         assertBalanced(transaction.entries);
         await db.query(
-          `INSERT INTO ${n}.transactions (id,idempotency_key,kind,metadata,created_at) VALUES ($1,$2,$3,$4::text::jsonb,$5::timestamptz)`,
-          [transaction.id, transaction.idempotencyKey, transaction.kind, JSON.stringify(transaction.metadata), transaction.createdAt],
+          `INSERT INTO ${at}transactions (id,idempotency_key,kind,metadata,created_at) VALUES ($1,$2,$3,$4::text::jsonb,$5::timestamptz)`,
+          [
+            transaction.id,
+            transaction.idempotencyKey,
+            transaction.kind,
+            JSON.stringify(transaction.metadata),
+            transaction.createdAt,
+          ],
         );
         for (const [position, entry] of transaction.entries.entries())
           await db.query(
-            `INSERT INTO ${n}.entries (transaction_id,position,account_id,amount_cents) VALUES ($1,$2,$3,$4)`,
+            `INSERT INTO ${at}entries (transaction_id,position,account_id,amount_cents) VALUES ($1,$2,$3,$4)`,
             [transaction.id, position, entry.accountId, entry.amountCents],
           );
         const current = await snapshot(db, input.accountId);
         if (!current) throw new Error("wallet: account not found");
         if (input.kind === "dispute" || current.balanceCents < 0)
-          await db.query(`UPDATE ${n}.accounts SET status='frozen' WHERE id=$1`, [input.accountId]);
+          await db.query(
+            `UPDATE ${at}accounts SET status='frozen' WHERE id=$1`,
+            [input.accountId],
+          );
         const updated = await snapshot(db, input.accountId);
         if (!updated) throw new Error("wallet: account not found");
         return { account: updated, transaction };
       }),
     createAccount: async (value) => {
       await client.query(
-        `INSERT INTO ${n}.accounts (id,owner_id,currency,status,allow_negative,created_at) VALUES ($1,$2,$3,$4,$5,$6::timestamptz) ON CONFLICT (id) DO NOTHING`,
+        `INSERT INTO ${at}accounts (id,owner_id,currency,status,allow_negative,created_at) VALUES ($1,$2,$3,$4,$5,$6::timestamptz) ON CONFLICT (id) DO NOTHING`,
         [
           value.id,
           value.ownerId,
@@ -222,7 +250,7 @@ export const createPostgresWalletStore = ({
     snapshot: (id) => snapshot(client, id),
     history: async (id, limit = 100) => {
       const rows = await client.query<{ transaction_id: string }>(
-        `SELECT transaction_id FROM ${n}.entries WHERE account_id=$1 ORDER BY transaction_id DESC LIMIT $2`,
+        `SELECT transaction_id FROM ${at}entries WHERE account_id=$1 ORDER BY transaction_id DESC LIMIT $2`,
         [id, limit],
       );
       return (
@@ -235,7 +263,7 @@ export const createPostgresWalletStore = ({
     },
     listAccounts: async ({ limit, prefix }) => {
       const rows = await client.query<{ id: string }>(
-        `SELECT id FROM ${n}.accounts WHERE ($1::text IS NULL OR id LIKE $1 || '%') ORDER BY created_at DESC LIMIT $2`,
+        `SELECT id FROM ${at}accounts WHERE ($1::text IS NULL OR id LIKE $1 || '%') ORDER BY created_at DESC LIMIT $2`,
         [prefix ?? null, limit],
       );
       return (
@@ -256,7 +284,7 @@ export const createPostgresWalletStore = ({
         assertBalanced(input.entries);
         const ids = [...new Set(input.entries.map((entry) => entry.accountId))];
         const locked = await db.query<AccountRow>(
-          `SELECT id,owner_id,currency,status,allow_negative,created_at FROM ${n}.accounts WHERE id IN (${placeholders(ids.length)}) FOR UPDATE`,
+          `SELECT id,owner_id,currency,status,allow_negative,created_at FROM ${at}accounts WHERE id IN (${placeholders(ids.length)}) FOR UPDATE`,
           ids,
         );
         if (locked.rows.length !== ids.length)
@@ -272,7 +300,7 @@ export const createPostgresWalletStore = ({
             const current = await snapshot(db, entry.accountId);
             const held = captures.length
               ? await db.query<{ amount_cents: bigint | number | string }>(
-                  `SELECT amount_cents FROM ${n}.reservations WHERE id IN (${placeholders(captures.length)}) AND account_id=$${captures.length + 1} AND status='active' FOR UPDATE`,
+                  `SELECT amount_cents FROM ${at}reservations WHERE id IN (${placeholders(captures.length)}) AND account_id=$${captures.length + 1} AND status='active' FOR UPDATE`,
                   [...captures, entry.accountId],
                 )
               : { rowCount: 0, rows: [] };
@@ -293,7 +321,7 @@ export const createPostgresWalletStore = ({
           createdAt: new Date().toISOString(),
         };
         await db.query(
-          `INSERT INTO ${n}.transactions (id,idempotency_key,kind,metadata,created_at) VALUES ($1,$2,$3,$4::text::jsonb,$5::timestamptz)`,
+          `INSERT INTO ${at}transactions (id,idempotency_key,kind,metadata,created_at) VALUES ($1,$2,$3,$4::text::jsonb,$5::timestamptz)`,
           [
             value.id,
             value.idempotencyKey,
@@ -304,12 +332,12 @@ export const createPostgresWalletStore = ({
         );
         for (const [position, entry] of value.entries.entries())
           await db.query(
-            `INSERT INTO ${n}.entries (transaction_id,position,account_id,amount_cents) VALUES ($1,$2,$3,$4)`,
+            `INSERT INTO ${at}entries (transaction_id,position,account_id,amount_cents) VALUES ($1,$2,$3,$4)`,
             [value.id, position, entry.accountId, entry.amountCents],
           );
         if (captures.length) {
           const updated = await db.query(
-            `UPDATE ${n}.reservations SET status='captured',capture_transaction_id=$1 WHERE id IN (${placeholders(captures.length, 2)}) AND status='active' RETURNING id`,
+            `UPDATE ${at}reservations SET status='captured',capture_transaction_id=$1 WHERE id IN (${placeholders(captures.length, 2)}) AND status='active' RETURNING id`,
             [value.id, ...captures],
           );
           if (updated.rowCount !== captures.length)
@@ -321,12 +349,12 @@ export const createPostgresWalletStore = ({
       client.transaction(async (db) => {
         const existing = (
           await db.query<ReservationRow>(
-            `SELECT id,account_id,amount_cents,status,purpose,expires_at,created_at FROM ${n}.reservations WHERE idempotency_key=$1`,
+            `SELECT id,account_id,amount_cents,status,purpose,expires_at,created_at FROM ${at}reservations WHERE idempotency_key=$1`,
             [input.idempotencyKey],
           )
         ).rows[0];
         if (existing) return reservation(existing);
-        await db.query(`SELECT id FROM ${n}.accounts WHERE id=$1 FOR UPDATE`, [
+        await db.query(`SELECT id FROM ${at}accounts WHERE id=$1 FOR UPDATE`, [
           input.accountId,
         ]);
         const current = await snapshot(db, input.accountId);
@@ -344,7 +372,7 @@ export const createPostgresWalletStore = ({
           createdAt: new Date().toISOString(),
         };
         await db.query(
-          `INSERT INTO ${n}.reservations (id,idempotency_key,account_id,amount_cents,status,purpose,expires_at,created_at) VALUES ($1,$2,$3,$4,'active',$5,$6::timestamptz,$7::timestamptz)`,
+          `INSERT INTO ${at}reservations (id,idempotency_key,account_id,amount_cents,status,purpose,expires_at,created_at) VALUES ($1,$2,$3,$4,'active',$5,$6::timestamptz,$7::timestamptz)`,
           [
             value.id,
             input.idempotencyKey,
@@ -360,7 +388,7 @@ export const createPostgresWalletStore = ({
     release: (id) =>
       client.transaction(async (db) => {
         await db.query(
-          `UPDATE ${n}.reservations SET status='released' WHERE id=$1 AND status='active'`,
+          `UPDATE ${at}reservations SET status='released' WHERE id=$1 AND status='active'`,
           [id],
         );
         const value = await loadReservation(db, id);
@@ -369,13 +397,19 @@ export const createPostgresWalletStore = ({
       }),
     reviewAccountStatus: ({ accountId, status }) =>
       client.transaction(async (db) => {
-        await db.query(`SELECT id FROM ${n}.accounts WHERE id=$1 FOR UPDATE`, [accountId]);
+        await db.query(`SELECT id FROM ${at}accounts WHERE id=$1 FOR UPDATE`, [
+          accountId,
+        ]);
         const current = await snapshot(db, accountId);
         if (!current) throw new Error("wallet: account not found");
-        if (current.status === "closed") throw new Error("wallet: closed account cannot be reviewed");
+        if (current.status === "closed")
+          throw new Error("wallet: closed account cannot be reviewed");
         if (status === "active" && current.balanceCents < 0)
           throw new Error("wallet: negative account cannot be reactivated");
-        await db.query(`UPDATE ${n}.accounts SET status=$2 WHERE id=$1`, [accountId, status]);
+        await db.query(`UPDATE ${at}accounts SET status=$2 WHERE id=$1`, [
+          accountId,
+          status,
+        ]);
         const updated = await snapshot(db, accountId);
         if (!updated) throw new Error("wallet: account not found");
         return updated;

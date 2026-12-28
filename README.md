@@ -98,3 +98,18 @@ The Postgres helper uses transaction-scoped advisory locks and requires that the
 ## Migration to 0.14.0
 
 Use Agency 0.9 with a tenant-bound instance, operation authorization, trusted live policy revision and protected results. Review legacy pending actions offline and reissue approvals. Reuse a stable business key and exact inputs. Never automatically resubmit uncertain work.
+
+## Apps that may not create schemas
+
+On a shared database an app usually owns one schema and may not make more. Pass
+a prefix instead of a schema name, to the SQL and to every store:
+
+```ts
+const tables = { prefix: "wallet" };
+
+walletPostgresSchemaSql(tables);
+// and `namespace: tables` when you create a store
+```
+
+The tables are then made in the connection's own schema, as `wallet_…`. A prefix
+is at most 16 lowercase letters, digits and underscores.
