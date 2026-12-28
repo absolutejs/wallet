@@ -1,4 +1,10 @@
-import { assertFundingMatch, checkFundingLimit, fundingTerms, journalMetadata } from "./funding";
+import { tablesOf, type WalletTables } from "./tables";
+import {
+  assertFundingMatch,
+  checkFundingLimit,
+  fundingTerms,
+  journalMetadata,
+} from "./funding";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   and,
@@ -20,6 +26,7 @@ import {
   index,
   integer,
   pgSchema,
+  pgTable,
   primaryKey,
   text,
   timestamp,
@@ -54,11 +61,6 @@ const portableJsonb = customType<{ data: unknown; driverData: unknown }>({
 const encodedJsonb = <Value>(value: Value) =>
   sql<Value>`${JSON.stringify(value)}::text::jsonb`;
 
-const namespaceOf = (value: string) => {
-  if (!/^[a-z][a-z0-9_]*$/i.test(value))
-    throw new Error("wallet: PostgreSQL namespace must be a simple identifier");
-  return value;
-};
 const date = (value: string | null | undefined) =>
   value ? new Date(value) : null;
 const iso = (value: Date) => value.toISOString();
@@ -69,9 +71,10 @@ const safeCents = (value: number | string) => {
   return result;
 };
 
-export const walletDrizzleSchema = (namespace = "wallet") => {
-  const schema = pgSchema(namespaceOf(namespace));
-  const accounts = schema.table("accounts", {
+export const walletDrizzleSchema = (namespace: WalletTables = "wallet") => {
+  const { own, schema } = tablesOf(namespace);
+  const table = (schema ? pgSchema(schema).table : pgTable) as typeof pgTable;
+  const accounts = table(`${own}accounts`, {
     allow_negative: boolean().notNull().default(false),
     created_at: timestamp({ mode: "date", withTimezone: true })
       .notNull()
@@ -81,7 +84,7 @@ export const walletDrizzleSchema = (namespace = "wallet") => {
     owner_id: text(),
     status: text().$type<WalletAccountStatus>().notNull().default("active"),
   });
-  const transactions = schema.table("transactions", {
+  const transactions = table(`${own}transactions`, {
     created_at: timestamp({ mode: "date", withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -90,8 +93,8 @@ export const walletDrizzleSchema = (namespace = "wallet") => {
     kind: text().$type<WalletTransactionKind>().notNull(),
     metadata: portableJsonb().$type<Record<string, string>>().notNull(),
   });
-  const entries = schema.table(
-    "entries",
+  const entries = table(
+    `${own}entries`,
     {
       account_id: text()
         .notNull()
@@ -104,14 +107,14 @@ export const walletDrizzleSchema = (namespace = "wallet") => {
     },
     (table) => [
       primaryKey({ columns: [table.transaction_id, table.position] }),
-      index("wallet_entries_account_idx").on(
+      index(`${own}wallet_entries_account_idx`).on(
         table.account_id,
         table.transaction_id,
       ),
     ],
   );
-  const reservations = schema.table(
-    "reservations",
+  const reservations = table(
+    `${own}reservations`,
     {
       account_id: text()
         .notNull()
@@ -133,13 +136,13 @@ export const walletDrizzleSchema = (namespace = "wallet") => {
         .default("active"),
     },
     (table) => [
-      index("wallet_reservations_active_idx")
+      index(`${own}wallet_reservations_active_idx`)
         .on(table.account_id, table.expires_at)
         .where(eq(table.status, "active")),
     ],
   );
-  const agentAllowances = schema.table(
-    "agent_allowances",
+  const agentAllowances = table(
+    `${own}agent_allowances`,
     {
       account_id: text()
         .notNull()
@@ -162,19 +165,19 @@ export const walletDrizzleSchema = (namespace = "wallet") => {
       valid_until: timestamp({ mode: "date", withTimezone: true }),
     },
     (table) => [
-      index("wallet_agent_allowances_agent_idx").on(
+      index(`${own}wallet_agent_allowances_agent_idx`).on(
         table.agent_id,
         table.status,
       ),
-      index("wallet_agent_allowances_tenant_idx").on(
+      index(`${own}wallet_agent_allowances_tenant_idx`).on(
         table.tenant_id,
         table.status,
         table.updated_at,
       ),
     ],
   );
-  const spendMandates = schema.table(
-    "spend_mandates",
+  const spendMandates = table(
+    `${own}spend_mandates`,
     {
       agency_action_id: text(),
       agent_id: text().notNull(),
@@ -206,15 +209,15 @@ export const walletDrizzleSchema = (namespace = "wallet") => {
       status: text().$type<SpendMandateStatus>().notNull(),
     },
     (table) => [
-      uniqueIndex("wallet_spend_mandates_idempotency_idx").on(
+      uniqueIndex(`${own}wallet_spend_mandates_idempotency_idx`).on(
         table.allowance_id,
         table.idempotency_key,
       ),
-      index("wallet_spend_mandates_allowance_idx").on(
+      index(`${own}wallet_spend_mandates_allowance_idx`).on(
         table.allowance_id,
         table.created_at,
       ),
-      index("wallet_spend_mandates_status_idx").on(
+      index(`${own}wallet_spend_mandates_status_idx`).on(
         table.status,
         table.created_at,
       ),
@@ -231,9 +234,9 @@ export const walletDrizzleSchema = (namespace = "wallet") => {
   };
 };
 
-type WalletTables = ReturnType<typeof walletDrizzleSchema>;
-type AccountRow = WalletTables["accounts"]["$inferSelect"];
-type ReservationRow = WalletTables["reservations"]["$inferSelect"];
+type WalletSchema = ReturnType<typeof walletDrizzleSchema>;
+type AccountRow = WalletSchema["accounts"]["$inferSelect"];
+type ReservationRow = WalletSchema["reservations"]["$inferSelect"];
 
 const accountOf = (row: AccountRow): WalletAccount => ({
   ...(row.allow_negative ? { allowNegative: true } : {}),
@@ -255,7 +258,7 @@ const reservationOf = (row: ReservationRow): WalletReservation => ({
 
 export const createDrizzleAgentWalletStore = <DB extends AnyPgDatabase>(
   db: DB,
-  options: { namespace?: string } = {},
+  options: { namespace?: WalletTables } = {},
 ): AgentWalletStore => {
   const { agentAllowances, spendMandates } = walletDrizzleSchema(
     options.namespace,
@@ -415,7 +418,7 @@ export const createDrizzleAgentWalletStore = <DB extends AnyPgDatabase>(
 
 export const createDrizzleWalletStore = <DB extends AnyPgDatabase>(
   db: DB,
-  options: { namespace?: string } = {},
+  options: { namespace?: WalletTables } = {},
 ): WalletStore => {
   const { accounts, entries, reservations, transactions } = walletDrizzleSchema(
     options.namespace,
@@ -548,7 +551,11 @@ export const createDrizzleWalletStore = <DB extends AnyPgDatabase>(
         );
         const { transactionKind, amount } = fundingTerms(input);
         // A concurrent delivery can finish while we wait for the account locks.
-        const retry = await loadTransaction(transaction, "idempotency_key", input.idempotencyKey);
+        const retry = await loadTransaction(
+          transaction,
+          "idempotency_key",
+          input.idempotencyKey,
+        );
         if (retry) {
           assertFundingMatch(input, retry);
           const existing = await snapshot(transaction, input.accountId);
@@ -561,8 +568,17 @@ export const createDrizzleWalletStore = <DB extends AnyPgDatabase>(
         if (input.kind === "funding" && account.status !== "active")
           throw new Error("wallet: funding account is not active");
         if (options && input.kind === "funding") {
-          checkFundingLimit(input, options.policy, await snapshot(transaction, input.accountId));
-          if (options.direct && !clearing.allow_negative && ((await snapshot(transaction, input.clearingAccountId))?.availableCents ?? 0) < amount)
+          checkFundingLimit(
+            input,
+            options.policy,
+            await snapshot(transaction, input.accountId),
+          );
+          if (
+            options.direct &&
+            !clearing.allow_negative &&
+            ((await snapshot(transaction, input.clearingAccountId))
+              ?.availableCents ?? 0) < amount
+          )
             throw new Error("wallet: insufficient available balance");
         }
         const value: WalletTransaction = {

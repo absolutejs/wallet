@@ -7,3 +7,4 @@ export * from "./postgres";
 export * from "./postgres-wallet";
 export * from "./protocols";
 export { inspectWalletFunding, inspectWalletFundingPolicy, postgresFundingTransaction, type FundingTransaction, type FundingOperations } from "./funding";
+export type { WalletTables } from "./tables";
